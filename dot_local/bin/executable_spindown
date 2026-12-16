@@ -1,0 +1,59 @@
+#!/bin/bash
+# spindown          delete all spinup workspaces (the workspace volume) and free the disk space
+# spindown --all    also delete agent logins (home volume) and the sandbox image
+#                   (next `spinup` then has to rebuild the image, about a minute)
+#
+# Counterpart to `spinup`. Stops any running spinup containers first. Asks before deleting.
+set -euo pipefail
+
+workspace_volume="spinup-workspace"
+home_volume="spinup-home"
+image_name="spinup-sandbox"
+
+remove_everything=false
+case "${1:-}" in
+  --all) remove_everything=true ;;
+  "") ;;
+  -h|--help) sed -n '2,5p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+  *) echo "usage: spindown [--all]" >&2; exit 1 ;;
+esac
+
+if ! docker info >/dev/null 2>&1; then
+  echo "Docker isn't running, so there is nothing to clean up."
+  exit 0
+fi
+
+volume_exists() { docker volume inspect "$1" >/dev/null 2>&1; }
+
+if volume_exists "$workspace_volume" && docker image inspect "$image_name" >/dev/null 2>&1; then
+  echo "Workspaces that will be deleted (size, name):"
+  docker run --rm -v "$workspace_volume:/workspace:ro" "$image_name" \
+    bash -c 'cd /workspace && du -sh -- * 2>/dev/null || echo "(none)"'
+elif volume_exists "$workspace_volume"; then
+  echo "The workspace volume '$workspace_volume' will be deleted."
+else
+  echo "No workspace volume found."
+fi
+
+if $remove_everything; then
+  echo "Also deleting: agent logins ($home_volume) and image ($image_name)."
+fi
+
+read -r -p "Permanently delete this data? [y/N] " confirmation
+[[ "$confirmation" == [yY] ]] || { echo "Cancelled."; exit 0; }
+
+running_containers="$(docker ps -q --filter 'name=^spinup-')"
+if [ -n "$running_containers" ]; then
+  echo "Stopping running spinup sessions..."
+  # shellcheck disable=SC2086
+  docker stop $running_containers >/dev/null
+fi
+
+volume_exists "$workspace_volume" && docker volume rm "$workspace_volume" >/dev/null
+if $remove_everything; then
+  volume_exists "$home_volume" && docker volume rm "$home_volume" >/dev/null
+  docker image rm "$image_name" >/dev/null 2>&1 || true
+fi
+
+echo "Done. Docker disk usage now:"
+docker system df
