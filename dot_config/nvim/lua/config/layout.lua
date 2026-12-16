@@ -73,6 +73,25 @@ function M.setup()
   vim.opt.wrap = true
   vim.opt.linebreak = true
 
+  -- textwidth above is for the centered layout and `gq`, not for hard-wrapping while typing.
+  -- The "t" flag auto-wraps text and "c" auto-wraps comments once a line passes textwidth, which
+  -- broke lines in .txt, .md and code comments. Strip both after ftplugins have run, so they
+  -- can't re-add them. gitcommit keeps its conventional 72-column auto-wrap.
+  vim.opt.formatoptions:remove({ "t", "c" })
+  vim.api.nvim_create_autocmd("FileType", {
+    group = vim.api.nvim_create_augroup("no_autowrap", { clear = true }),
+    callback = function(event)
+      if event.match == "gitcommit" then return end
+      vim.opt_local.formatoptions:remove({ "t", "c" })
+    end,
+  })
+  -- This runs on VeryLazy, after the file given on the command line already fired FileType.
+  for _, buf in ipairs(vim.api.nvim_list_bufs()) do
+    if vim.api.nvim_buf_is_loaded(buf) and vim.bo[buf].filetype ~= "gitcommit" then
+      vim.bo[buf].formatoptions = vim.bo[buf].formatoptions:gsub("[tc]", "")
+    end
+  end
+
   -- VeryLazy already fired by the time this runs, so apply immediately
   vim.schedule(M.apply)
 
