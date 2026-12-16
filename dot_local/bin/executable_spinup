@@ -1,5 +1,8 @@
 #!/bin/bash
 # spinup [github-url|owner/repo] [name]   start a sandboxed task workspace
+# spinup add [path ...]                   copy files/folders from your Mac into a running workspace
+#                                         (no path = fuzzy-find one: type to filter, Tab to multi-select)
+# spinup cd [name]                        open a shell in an existing workspace (no name = pick one)
 # spinup ls                               list workspaces
 # spinup rm <name>                        delete a workspace
 # spinup rebuild                          rebuild the sandbox image
@@ -52,8 +55,114 @@ normalize_repo_url() {
   echo "$raw_url"
 }
 
+# Files and folders to offer in the fuzzy finder (Downloads first).
+list_candidate_paths() {
+  local search_roots=() candidate_root
+  for candidate_root in "$HOME/Downloads" "$HOME/Desktop" "$HOME/Documents" "$PWD"; do
+    [ -d "$candidate_root" ] && search_roots+=("$candidate_root")
+  done
+  if command -v fd >/dev/null 2>&1; then
+    fd --hidden --exclude .git --exclude node_modules --max-depth 4 . "${search_roots[@]}" 2>/dev/null
+  else
+    find "${search_roots[@]}" -maxdepth 4 \( -name .git -o -name node_modules \) -prune -o -print 2>/dev/null
+  fi | awk '!seen[$0]++'
+}
+
+# Copy host files/folders into the running workspace (lands in /workspace/<task>/).
+add_to_session() {
+  docker info >/dev/null 2>&1 || { echo "Docker isn't running, so no workspace is open." >&2; exit 1; }
+
+  local running_containers=() container_line
+  while IFS= read -r container_line; do
+    [ -n "$container_line" ] && running_containers+=("$container_line")
+  done < <(docker ps --format '{{.Names}}' --filter 'name=^spinup-')
+
+  local target_container
+  case ${#running_containers[@]} in
+    0) echo "No running spinup workspace. Start one with: spinup" >&2; exit 1 ;;
+    1) target_container="${running_containers[0]}" ;;
+    *) if command -v fzf >/dev/null 2>&1; then
+         target_container="$(printf '%s\n' "${running_containers[@]}" | fzf --prompt='add to which workspace> ' --height=40%)" || exit 0
+       else
+         echo "Several workspaces are running:"
+         printf '  %s\n' "${running_containers[@]}"
+         read -r -p "Container name: " target_container
+       fi ;;
+  esac
+  local target_task="${target_container#spinup-}"
+  local destination_directory="/workspace/$target_task"
+
+  local source_paths=() source_path
+  if [ $# -gt 0 ]; then
+    source_paths=("$@")
+  elif command -v fzf >/dev/null 2>&1; then
+    while IFS= read -r source_path; do
+      [ -n "$source_path" ] && source_paths+=("$source_path")
+    done < <(list_candidate_paths | fzf -m --height=60% --prompt="add to $target_task> " \
+      --header='type to filter, Tab to multi-select, Enter to add' \
+      --preview='ls -ld {}; file -b {}' --preview-window=down,3)
+  else
+    read -e -r -p "Path to add: " source_path
+    source_paths=("${source_path/#\~/$HOME}")
+  fi
+  [ ${#source_paths[@]} -gt 0 ] || { echo "Nothing selected."; exit 0; }
+
+  local item_name
+  for source_path in "${source_paths[@]}"; do
+    source_path="${source_path/#\~/$HOME}"
+    if [ ! -e "$source_path" ]; then
+      echo "Not found: $source_path" >&2
+      continue
+    fi
+    item_name="$(basename "$source_path")"
+    if docker exec "$target_container" test -e "$destination_directory/$item_name"; then
+      read -r -p "$item_name already exists in $target_task. Overwrite? [y/N] " overwrite_confirmation
+      [[ "$overwrite_confirmation" == [yY] ]] || { echo "Skipped $item_name."; continue; }
+    fi
+    docker cp "$source_path" "$target_container:$destination_directory/"
+    docker exec -u root "$target_container" chown -R node:node "$destination_directory/$item_name"
+    echo "Added $item_name -> $destination_directory/$item_name"
+
+    if [[ "$item_name" == *.zip ]]; then
+      read -r -p "Extract $item_name into $destination_directory? [Y/n] " extract_confirmation
+      if [[ "$extract_confirmation" != [nN] ]]; then
+        docker exec -w "$destination_directory" "$target_container" unzip -n -q "$item_name"
+        docker exec -w "$destination_directory" "$target_container" rm -f "$item_name"
+        echo "Extracted (existing files kept) and removed the zip copy."
+      fi
+    fi
+  done
+}
+
 command_name="${1:-}"
 case "$command_name" in
+  add)
+    shift
+    add_to_session "$@"
+    exit 0 ;;
+  cd)
+    ensure_docker_running; ensure_image
+    task_name="${2:-}"
+    if [ -z "$task_name" ]; then
+      existing_workspaces=()
+      while IFS= read -r workspace_line; do
+        [ -n "$workspace_line" ] && existing_workspaces+=("$workspace_line")
+      done < <(run_in_volume "$image_name" ls -1 /workspace)
+      case ${#existing_workspaces[@]} in
+        0) echo "No workspaces yet. Start one with: spinup" >&2; exit 1 ;;
+        1) task_name="${existing_workspaces[0]}" ;;
+        *) if command -v fzf >/dev/null 2>&1; then
+             task_name="$(printf '%s\n' "${existing_workspaces[@]}" | fzf --prompt='cd into> ' --height=40%)" || exit 0
+           else
+             printf '  %s\n' "${existing_workspaces[@]}"
+             read -r -p "Workspace name: " task_name
+           fi ;;
+      esac
+    fi
+    run_in_volume "$image_name" test -d "/workspace/$task_name" \
+      || { echo "No workspace named '$task_name'. See: spinup ls" >&2; exit 1; }
+    # An empty URL plus a name goes through the normal path: attach if running, else resume.
+    exec "$0" "" "$task_name" ;;
   ls)
     ensure_docker_running; ensure_image
     run_in_volume "$image_name" ls -1 /workspace
@@ -70,7 +179,7 @@ case "$command_name" in
     ensure_docker_running; build_image
     exit 0 ;;
   -h|--help)
-    sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'
     exit 0 ;;
 esac
 
