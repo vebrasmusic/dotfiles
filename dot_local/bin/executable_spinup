@@ -30,13 +30,53 @@ ensure_docker_running() {
   exit 1
 }
 
+# Newest OpenCode v2 release, read from the same Homebrew tap formula your Mac installs from
+# (version + per-arch checksums). Prints "version arm64_sha x64_sha"; fails quietly when offline.
+latest_opencode_release() {
+  local formula version arm64_sha x64_sha
+  formula="$(curl -fsSL --max-time 5 https://raw.githubusercontent.com/anomalyco/homebrew-tap/HEAD/opencode-v2.rb)" || return 1
+  version="$(printf '%s\n' "$formula" | sed -n 's/^ *version "\(.*\)"/\1/p' | head -1)"
+  arm64_sha="$(printf '%s\n' "$formula" | awk '/opencode-linux-arm64\.tar\.gz/ {getline; gsub(/"/, "", $2); print $2}')"
+  x64_sha="$(printf '%s\n' "$formula" | awk '/opencode-linux-x64-baseline\.tar\.gz/ {getline; gsub(/"/, "", $2); print $2}')"
+  [ -n "$version" ] && [ -n "$arm64_sha" ] && [ -n "$x64_sha" ] || return 1
+  echo "$version $arm64_sha $x64_sha"
+}
+
 build_image() {
-  echo "Building $image_name (first run only, takes a few minutes)..."
-  docker build -t "$image_name" "$dockerfile_dir"
+  local previous_image_id build_args=() latest_release latest_version arm64_sha x64_sha
+  previous_image_id="$(docker image inspect -f '{{.Id}}' "$image_name" 2>/dev/null || true)"
+  if latest_release="$(latest_opencode_release)"; then
+    read -r latest_version arm64_sha x64_sha <<<"$latest_release"
+    build_args=(--build-arg "OPENCODE_VERSION=$latest_version" \
+                --build-arg "OPENCODE_SHA256_ARM64=$arm64_sha" \
+                --build-arg "OPENCODE_SHA256_X64=$x64_sha")
+    echo "Building $image_name with OpenCode $latest_version..."
+  else
+    echo "Couldn't look up the latest OpenCode (offline?), building with the Dockerfile's pinned version..."
+  fi
+  docker build -t "$image_name" ${build_args[@]+"${build_args[@]}"} "$dockerfile_dir"
+  # Drop the replaced image if no running session still uses it.
+  if [ -n "$previous_image_id" ] && [ "$previous_image_id" != "$(docker image inspect -f '{{.Id}}' "$image_name")" ]; then
+    docker image rm "$previous_image_id" >/dev/null 2>&1 || true
+  fi
 }
 
 ensure_image() {
   docker image inspect "$image_name" >/dev/null 2>&1 || build_image
+}
+
+# Used when starting a session: rebuild first if a newer OpenCode has been released
+# (only the OpenCode layer onward re-runs, a few seconds). Skipped quietly when offline.
+ensure_image_current() {
+  ensure_image
+  local latest_release latest_version installed_version
+  latest_release="$(latest_opencode_release)" || return 0
+  latest_version="${latest_release%% *}"
+  installed_version="$(docker image inspect -f '{{index .Config.Labels "spinup.opencode_version"}}' "$image_name")"
+  if [ "$installed_version" != "$latest_version" ]; then
+    echo "OpenCode $latest_version is out (image has ${installed_version:-an older one}), updating the sandbox image..."
+    build_image
+  fi
 }
 
 # Short-lived container with just the volumes mounted, for clone/ls/rm.
@@ -211,7 +251,7 @@ if ! [[ "$task_name" =~ ^[A-Za-z0-9._-]+$ ]]; then
 fi
 
 ensure_docker_running
-ensure_image
+ensure_image_current
 
 container_name="spinup-$task_name"
 if docker ps --format '{{.Names}}' | grep -qx "$container_name"; then
